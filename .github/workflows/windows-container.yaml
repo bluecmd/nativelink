@@ -32,24 +32,30 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Switch Docker to Windows containers mode
+      - name: Ensure Docker is in Windows containers mode
         shell: powershell
         run: |
-          & "$env:ProgramFiles\Docker\Docker\DockerCli.exe" -SwitchWindowsEngine
-          # Wait for engine to be ready
-          $timeout = 120
+          # GitHub Actions windows-2025 uses Docker Engine CE (not Docker Desktop).
+          # Docker EE/CE on Windows Server defaults to Windows containers mode.
+          # Ensure the Docker service is running.
+          Start-Service Docker -ErrorAction SilentlyContinue
+          $timeout = 60
           $elapsed = 0
           while ($elapsed -lt $timeout) {
             try {
               $info = docker info 2>&1
-              if ($info -match "OSType: windows") {
-                Write-Output "Windows Docker engine is ready."
+              if ($info -match "OS Type:\s*windows" -or $info -match "OSType:\s*windows") {
+                Write-Output "Docker is in Windows containers mode."
+                docker version
                 break
               }
-            } catch {}
+              Write-Output "Docker info: $($info | Select-String 'OS Type')"
+            } catch {
+              Write-Output "Docker not ready yet: $_"
+            }
             Start-Sleep -Seconds 5
             $elapsed += 5
-            Write-Output "Waiting for Windows Docker engine... ($elapsed/$timeout s)"
+            Write-Output "Waiting for Docker... ($elapsed/$timeout s)"
           }
           docker info
 
