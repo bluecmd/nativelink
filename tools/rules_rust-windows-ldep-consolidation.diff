@@ -1,0 +1,117 @@
+--- a/util/process_wrapper/options.rs
++++ b/util/process_wrapper/options.rs
+@@ -272,6 +272,58 @@
+     arg
+ }
+ 
++/// On Windows, rustc has a limit on the number of `-Ldependency` paths it can handle
++/// (empirically around 355). When exceeded, rustc fails to load crates via their
++/// transitive dependency chain. As a workaround, consolidate all `-Ldependency` paths
++/// into a single directory via symlinks when building for Windows targets.
++#[cfg(windows)]
++fn consolidate_ldeps(
++    ldep_paths: Vec<String>,
++    param_file: &str,
++) -> Result<Option<String>, OptionError> {
++    use std::os::windows::fs::symlink_file;
++    // Only consolidate when we have many -L entries (threshold well below the observed limit).
++    if ldep_paths.len() < 300 {
++        return Ok(None);
++    }
++    let consolidated_dir = format!("{param_file}.ldeps");
++    // Clean up any existing consolidated dir from a previous run.
++    let _ = std::fs::remove_dir_all(&consolidated_dir);
++    std::fs::create_dir_all(&consolidated_dir).map_err(|e| {
++        OptionError::Generic(format!("failed to create {consolidated_dir}: {e}"))
++    })?;
++    for dir in &ldep_paths {
++        let entries = match std::fs::read_dir(dir) {
++            Ok(e) => e,
++            Err(_) => continue,
++        };
++        for entry in entries.flatten() {
++            let path = entry.path();
++            let name = match path.file_name() {
++                Some(n) => n,
++                None => continue,
++            };
++            let target = std::path::Path::new(&consolidated_dir).join(name);
++            if target.exists() {
++                continue;
++            }
++            let abs = path
++                .canonicalize()
++                .unwrap_or_else(|_| path.clone());
++            let _ = symlink_file(&abs, &target);
++        }
++    }
++    Ok(Some(consolidated_dir))
++}
++
++#[cfg(not(windows))]
++fn consolidate_ldeps(
++    _ldep_paths: Vec<String>,
++    _param_file: &str,
++) -> Result<Option<String>, OptionError> {
++    Ok(None)
++}
++
+ /// Apply substitutions to the given param file. Returns true iff any allow-features flags were found.
+ fn prepare_param_file(
+     filename: &str,
+@@ -281,24 +333,52 @@
+ ) -> Result<bool, OptionError> {
+     fn process_file(
+         filename: &str,
++        top_level_filename: &str,
+         subst_mappings: &[(String, String)],
+         read_file: &mut impl FnMut(&str) -> Result<Vec<String>, OptionError>,
+         write_to_file: &mut impl FnMut(&str) -> Result<(), OptionError>,
++        collected_ldeps: &mut Vec<String>,
+     ) -> Result<bool, OptionError> {
+         let mut has_allow_features_flag = false;
+         for arg in read_file(filename)? {
+             let arg = prepare_arg(arg, subst_mappings);
+             has_allow_features_flag |= is_allow_features_flag(&arg);
+             if let Some(arg_file) = arg.strip_prefix('@') {
+-                has_allow_features_flag |=
+-                    process_file(arg_file, subst_mappings, read_file, write_to_file)?;
++                has_allow_features_flag |= process_file(
++                    arg_file,
++                    top_level_filename,
++                    subst_mappings,
++                    read_file,
++                    write_to_file,
++                    collected_ldeps,
++                )?;
++            } else if let Some(ldep) = arg.strip_prefix("-Ldependency=") {
++                collected_ldeps.push(ldep.to_string());
+             } else {
+                 write_to_file(&arg)?;
+             }
+         }
+         Ok(has_allow_features_flag)
+     }
+-    let has_allow_features_flag = process_file(filename, subst_mappings, read_file, write_to_file)?;
++    let mut collected_ldeps: Vec<String> = Vec::new();
++    let has_allow_features_flag = process_file(
++        filename,
++        filename,
++        subst_mappings,
++        read_file,
++        write_to_file,
++        &mut collected_ldeps,
++    )?;
++    match consolidate_ldeps(collected_ldeps.clone(), filename)? {
++        Some(consolidated_dir) => {
++            write_to_file(&format!("-Ldependency={consolidated_dir}"))?;
++        }
++        None => {
++            for dir in collected_ldeps {
++                write_to_file(&format!("-Ldependency={dir}"))?;
++            }
++        }
++    }
+     Ok(has_allow_features_flag)
+ }
+ 
