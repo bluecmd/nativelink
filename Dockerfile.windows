@@ -4,7 +4,7 @@
 
 FROM mcr.microsoft.com/windows/servercore:ltsc2025
 
-COPY bazel-bin/nativelink.exe C:/nativelink/nativelink.exe
+COPY nativelink.exe C:/nativelink/nativelink.exe
 
 EXPOSE 50051/tcp 50052/tcp
 

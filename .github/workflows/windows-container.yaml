@@ -20,15 +20,14 @@ jobs:
       - name: Download pre-built nativelink.exe
         shell: powershell
         run: |
-          New-Item -ItemType Directory -Force -Path bazel-bin | Out-Null
           $release = Invoke-RestMethod `
             -Uri "https://api.github.com/repos/bluecmd/nativelink/releases/tags/windows-prebuilt-v1" `
             -Headers @{ Authorization = "Bearer $env:GITHUB_TOKEN" }
           $asset = $release.assets | Where-Object { $_.name -eq "nativelink.exe" }
           Write-Output "Downloading $($asset.browser_download_url) ($($asset.size) bytes)..."
-          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile bazel-bin\nativelink.exe `
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile nativelink.exe `
             -Headers @{ Authorization = "Bearer $env:GITHUB_TOKEN" }
-          Write-Output "Downloaded: $((Get-Item bazel-bin\nativelink.exe).Length) bytes"
+          Write-Output "Downloaded: $((Get-Item nativelink.exe).Length) bytes"
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
