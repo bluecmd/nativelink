@@ -1919,7 +1919,7 @@ exit 0
     {
         #[cfg(target_family = "unix")]
         const TEST_WRAPPER_SCRIPT_CONTENT: &str = "\
-#!/bin/bash
+#!/usr/bin/env bash
 echo '{\"failure\":\"timeout\"}' > \"$SIDE_CHANNEL_FILE\"
 exit 1
 ";

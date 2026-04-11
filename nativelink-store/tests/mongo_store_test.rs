@@ -12,6 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// MongoDB does not publish FreeBSD binaries, so the embedded
+// mongo_runner used by these tests cannot start an instance there.
+#![cfg(not(target_os = "freebsd"))]
+
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 

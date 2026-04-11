@@ -1,5 +1,6 @@
 load("@bazel_skylib//lib:selects.bzl", "selects")
 load("@rules_python//python:defs.bzl", "py_binary", "py_test")
+load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
 load(
     "@rules_rust//rust:defs.bzl",
     "rust_binary",
@@ -51,6 +52,7 @@ PLATFORM_OS_ARCH = [
     ("macos", "x86_64"),
     ("windows", "aarch64"),
     ("windows", "x86_64"),
+    ("freebsd", "x86_64"),
 ]
 
 [
@@ -74,6 +76,21 @@ PLATFORM_NAMES = [
     )
     for (os, arch) in PLATFORM_OS_ARCH
 ]
+
+# toolchains_protoc does not publish a FreeBSD prebuilt, so wrap the
+# system-installed protoc (`pkg install protobuf`) for that host.
+sh_binary(
+    name = "freebsd_protoc",
+    srcs = ["freebsd_protoc_wrapper.sh"],
+    target_compatible_with = ["@platforms//os:freebsd"],
+)
+
+PROTOC_LABEL_BY_PLATFORM = {
+    platform: (
+        ":freebsd_protoc" if platform == "freebsd_x86_64" else "@@toolchains_protoc++protoc+toolchains_protoc_hub.{}//:bin/protoc".format(platform)  # buildifier: disable=canonical-repository
+    )
+    for platform in PLATFORM_NAMES
+}
 
 genrule(
     name = "gen_rs_protos",
@@ -112,23 +129,21 @@ genrule(
     cmd = select({
         platform: '''
         set -e
-        export PROTOC=$(execpath @@toolchains_protoc++protoc+toolchains_protoc_hub.{}//:bin/protoc)
+        export PROTOC=$(execpath {protoc_label})
 
         $(execpath :gen_protos_tool) $(SRCS) -o $(RULEDIR)
 
         for file in $(RULEDIR)/*.rs; do
             mv -- "$$file" "$${{file%.rs}}.pb.rs"
         done
-        '''.format(platform)  # buildifier: disable=canonical-repository
-        for platform in PLATFORM_NAMES
+        '''.format(protoc_label = label)
+        for platform, label in PROTOC_LABEL_BY_PLATFORM.items()
     }),
     tools = [
         ":gen_protos_tool",
     ] + select({
-        platform: [
-            "@@toolchains_protoc++protoc+toolchains_protoc_hub.{}//:bin/protoc".format(platform),  # buildifier: disable=canonical-repository
-        ]
-        for platform in PLATFORM_NAMES
+        platform: [label]
+        for platform, label in PROTOC_LABEL_BY_PLATFORM.items()
     }),
 )
 

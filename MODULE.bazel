@@ -17,6 +17,11 @@ python.toolchain(
 )
 use_repo(python, python = "python_versions")
 
+# Fallback Python toolchain for hosts without a rules_python hermetic
+# prebuilt (e.g. FreeBSD). Toolchain resolution prefers the hermetic
+# toolchains above when available; this only kicks in as a last resort.
+register_toolchains("@rules_python//python/runtime_env_toolchains:all")
+
 bazel_dep(name = "rules_rust", version = "0.68.1")
 archive_override(
     module_name = "rules_rust",
