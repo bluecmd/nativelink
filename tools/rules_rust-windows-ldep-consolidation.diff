@@ -1,6 +1,6 @@
 --- a/util/process_wrapper/options.rs
 +++ b/util/process_wrapper/options.rs
-@@ -272,6 +272,63 @@
+@@ -272,6 +272,67 @@
      arg
  }
  
@@ -31,6 +31,10 @@
 +        };
 +        for entry in entries.flatten() {
 +            let path = entry.path();
++            // Only stage regular files — skip directories (.exe.runfiles etc.)
++            if !path.is_file() {
++                continue;
++            }
 +            let name = match path.file_name() {
 +                Some(n) => n,
 +                None => continue,
@@ -64,7 +68,7 @@
  /// Apply substitutions to the given param file. Returns true iff any allow-features flags were found.
  fn prepare_param_file(
      filename: &str,
-@@ -281,24 +338,52 @@
+@@ -281,24 +342,52 @@
  ) -> Result<bool, OptionError> {
      fn process_file(
          filename: &str,
