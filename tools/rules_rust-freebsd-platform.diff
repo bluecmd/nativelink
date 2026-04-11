@@ -1,0 +1,23 @@
+diff --git a/rust/platform/triple.bzl b/rust/platform/triple.bzl
+--- a/rust/platform/triple.bzl
++++ b/rust/platform/triple.bzl
+@@ -93,7 +93,8 @@ def get_host_triple(repository_ctx, abi = {}):
+     supported_architectures = {
+         "linux": ["aarch64", "x86_64", "s390x", "powerpc64le"],
+         "macos": ["aarch64", "x86_64"],
+         "windows": ["aarch64", "x86_64"],
++        "freebsd": ["aarch64", "x86_64"],
+     }
+
+     arch = repository_ctx.os.arch
+@@ -117,6 +118,10 @@ def get_host_triple(repository_ctx, abi = {}):
+         return triple("{}-{}".format(
+             prefix,
+             abi.get(prefix, "msvc"),
+         ))
+
++    if "freebsd" in repository_ctx.os.name:
++        _validate_cpu_architecture(arch, supported_architectures["freebsd"])
++        return triple("{}-unknown-freebsd".format(arch))
++
+     fail("Unhandled host os: {}", repository_ctx.os.name)
