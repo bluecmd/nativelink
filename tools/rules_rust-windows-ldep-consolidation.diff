@@ -1,19 +1,19 @@
 --- a/util/process_wrapper/options.rs
 +++ b/util/process_wrapper/options.rs
-@@ -272,6 +272,58 @@
+@@ -272,6 +272,63 @@
      arg
  }
  
 +/// On Windows, rustc has a limit on the number of `-Ldependency` paths it can handle
 +/// (empirically around 355). When exceeded, rustc fails to load crates via their
-+/// transitive dependency chain. As a workaround, consolidate all `-Ldependency` paths
-+/// into a single directory via symlinks when building for Windows targets.
++/// transitive dependency chain (rust-lang/rust#110889). As a workaround, consolidate
++/// all `-Ldependency` paths into a single staging directory before invoking rustc.
++/// Uses hard links (cheap, no privileges needed) with a copy fallback.
 +#[cfg(windows)]
 +fn consolidate_ldeps(
 +    ldep_paths: Vec<String>,
 +    param_file: &str,
 +) -> Result<Option<String>, OptionError> {
-+    use std::os::windows::fs::symlink_file;
 +    // Only consolidate when we have many -L entries (threshold well below the observed limit).
 +    if ldep_paths.len() < 300 {
 +        return Ok(None);
@@ -39,10 +39,15 @@
 +            if target.exists() {
 +                continue;
 +            }
-+            let abs = path
-+                .canonicalize()
-+                .unwrap_or_else(|_| path.clone());
-+            let _ = symlink_file(&abs, &target);
++            // Prefer hard links (fast, no privilege needed on same volume).
++            // Fall back to copy if hard_link fails (e.g. cross-volume).
++            if std::fs::hard_link(&path, &target).is_err() {
++                std::fs::copy(&path, &target).map_err(|e| {
++                    OptionError::Generic(format!(
++                        "failed to stage {path:?} into ldeps dir: {e}"
++                    ))
++                })?;
++            }
 +        }
 +    }
 +    Ok(Some(consolidated_dir))
@@ -59,7 +64,7 @@
  /// Apply substitutions to the given param file. Returns true iff any allow-features flags were found.
  fn prepare_param_file(
      filename: &str,
-@@ -281,24 +333,52 @@
+@@ -281,24 +338,52 @@
  ) -> Result<bool, OptionError> {
      fn process_file(
          filename: &str,
