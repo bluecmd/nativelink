@@ -1,0 +1,75 @@
+name: Build and Push Windows Container
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'windows-prebuilt-v*'
+
+jobs:
+  build-and-push:
+    runs-on: windows-2025
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Download pre-built nativelink.exe
+        shell: powershell
+        run: |
+          New-Item -ItemType Directory -Force -Path bazel-bin | Out-Null
+          $release = Invoke-RestMethod `
+            -Uri "https://api.github.com/repos/bluecmd/nativelink/releases/tags/windows-prebuilt-v1" `
+            -Headers @{ Authorization = "Bearer $env:GITHUB_TOKEN" }
+          $asset = $release.assets | Where-Object { $_.name -eq "nativelink.exe" }
+          Write-Output "Downloading $($asset.browser_download_url) ($($asset.size) bytes)..."
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile bazel-bin\nativelink.exe `
+            -Headers @{ Authorization = "Bearer $env:GITHUB_TOKEN" }
+          Write-Output "Downloaded: $((Get-Item bazel-bin\nativelink.exe).Length) bytes"
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Switch Docker to Windows containers mode
+        shell: powershell
+        run: |
+          & "$env:ProgramFiles\Docker\Docker\DockerCli.exe" -SwitchWindowsEngine
+          # Wait for engine to be ready
+          $timeout = 120
+          $elapsed = 0
+          while ($elapsed -lt $timeout) {
+            try {
+              $info = docker info 2>&1
+              if ($info -match "OSType: windows") {
+                Write-Output "Windows Docker engine is ready."
+                break
+              }
+            } catch {}
+            Start-Sleep -Seconds 5
+            $elapsed += 5
+            Write-Output "Waiting for Windows Docker engine... ($elapsed/$timeout s)"
+          }
+          docker info
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build Windows container image
+        shell: powershell
+        run: |
+          docker build --isolation=process `
+            -f Dockerfile.windows `
+            -t ghcr.io/${{ github.repository_owner }}/nativelink:windows-ltsc2025 `
+            .
+
+      - name: Push to GHCR
+        shell: powershell
+        run: |
+          docker push ghcr.io/${{ github.repository_owner }}/nativelink:windows-ltsc2025
+          Write-Output "Pushed: ghcr.io/${{ github.repository_owner }}/nativelink:windows-ltsc2025"
