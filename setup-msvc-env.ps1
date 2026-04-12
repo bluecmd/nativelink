@@ -29,8 +29,13 @@ $binDir = 'C:\msvc\bin'
 New-Item -ItemType Directory -Force -Path $binDir | Out-Null
 # Link ALL files from the MSVC bin directory (cl.exe needs many companion
 # DLLs like clui.dll, c1.dll, c1xx.dll, c2.dll, mspdb*.dll, etc.)
-Get-ChildItem "$msvc\bin\Hostx64\x64\*" -File | ForEach-Object {
-    New-Item -ItemType HardLink -Path "$binDir\$($_.Name)" -Target $_.FullName -ErrorAction SilentlyContinue | Out-Null
+# Also recurse into subdirectories like 1033/ (locale resources).
+Get-ChildItem "$msvc\bin\Hostx64\x64" -Recurse -File | ForEach-Object {
+    $rel = $_.FullName.Substring("$msvc\bin\Hostx64\x64\".Length)
+    $dest = Join-Path $binDir $rel
+    $destDir = Split-Path $dest -Parent
+    if (-not (Test-Path $destDir)) { New-Item -ItemType Directory -Force -Path $destDir | Out-Null }
+    New-Item -ItemType HardLink -Path $dest -Target $_.FullName -ErrorAction SilentlyContinue | Out-Null
 }
 
 Write-Host "Generated start.cmd with MSVC $msvcVer, SDK $sdkVer"
