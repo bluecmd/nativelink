@@ -27,15 +27,10 @@ $lines | Set-Content -Path C:\nativelink\start.cmd -Encoding ASCII
 # executor can find the tools without relying on PATH or relative paths.
 $binDir = 'C:\msvc\bin'
 New-Item -ItemType Directory -Force -Path $binDir | Out-Null
-$tools = @('cl.exe', 'link.exe', 'lib.exe', 'dumpbin.exe', 'c1.dll', 'c1xx.dll',
-           'c2.dll', 'msobj140.dll', 'mspdb140.dll', 'mspdbcore.dll', 'mspdbsrv.exe',
-           'mspft140.dll', 'msvcp140.dll', 'vcruntime140.dll', 'tbbmalloc.dll',
-           'vcruntime140_1.dll')
-foreach ($t in $tools) {
-    $src = "$msvc\bin\Hostx64\x64\$t"
-    if (Test-Path $src) {
-        New-Item -ItemType HardLink -Path "$binDir\$t" -Target $src | Out-Null
-    }
+# Link ALL files from the MSVC bin directory (cl.exe needs many companion
+# DLLs like clui.dll, c1.dll, c1xx.dll, c2.dll, mspdb*.dll, etc.)
+Get-ChildItem "$msvc\bin\Hostx64\x64\*" -File | ForEach-Object {
+    New-Item -ItemType HardLink -Path "$binDir\$($_.Name)" -Target $_.FullName -ErrorAction SilentlyContinue | Out-Null
 }
 
 Write-Host "Generated start.cmd with MSVC $msvcVer, SDK $sdkVer"
