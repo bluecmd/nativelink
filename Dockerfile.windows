@@ -1,11 +1,48 @@
-# Windows container for nativelink
+# Windows container for nativelink with MSVC Build Tools
 # Build 26100 (Windows Server 2025 / ltsc2025)
 # Uses ServerCore so VCRUNTIME140.dll and the Universal CRT are pre-installed.
+#
+# The MSVC toolset (cl.exe, link.exe, lib.exe) and Windows SDK are installed
+# so that NativeLink workers can execute Bazel C++ compile/link actions.
+# A start.cmd wrapper sets PATH, INCLUDE, and LIB before launching nativelink.
 
 FROM mcr.microsoft.com/windows/servercore:ltsc2025
+
+SHELL ["powershell", "-Command", "$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue';"]
+
+# Install VS Build Tools with the MSVC x64 compiler and Windows SDK.
+# Only the VC.Tools.x86.x64 component and a matching Windows SDK are needed;
+# the full VCTools workload pulls in ATL/MFC/CMake/etc. that we don't need.
+RUN Invoke-WebRequest -Uri https://aka.ms/vs/17/release/vs_buildtools.exe \
+      -OutFile C:\vs_buildtools.exe ; \
+    Start-Process -Wait -FilePath C:\vs_buildtools.exe -ArgumentList \
+      '--quiet', '--wait', '--norestart', '--nocache', \
+      '--installPath', 'C:\BuildTools', \
+      '--add', 'Microsoft.VisualStudio.Component.VC.Tools.x86.x64', \
+      '--add', 'Microsoft.VisualStudio.Component.Windows11SDK.26100' ; \
+    Remove-Item -Force C:\vs_buildtools.exe ; \
+    Remove-Item -Recurse -Force 'C:\Program Files (x86)\Microsoft Visual Studio\Installer' -ErrorAction SilentlyContinue
+
+# Build a startup wrapper that sets the MSVC environment, then execs nativelink.
+# We discover the MSVC version directory at image build time so the Dockerfile
+# does not need to hardcode a version like 14.42.34433.
+RUN New-Item -ItemType Directory -Force -Path C:\nativelink | Out-Null ; \
+    $msvcVer = (Get-ChildItem 'C:\BuildTools\VC\Tools\MSVC' -Directory | \
+                Select-Object -First 1).Name ; \
+    $sdkVer  = '10.0.26100.0' ; \
+    $msvc    = "C:\BuildTools\VC\Tools\MSVC\$msvcVer" ; \
+    $sdkInc  = "C:\Program Files (x86)\Windows Kits\10\Include\$sdkVer" ; \
+    $sdkLib  = "C:\Program Files (x86)\Windows Kits\10\Lib\$sdkVer" ; \
+    @( \
+      '@echo off', \
+      "set PATH=$msvc\bin\Hostx64\x64;%PATH%", \
+      "set INCLUDE=$msvc\include;$sdkInc\ucrt;$sdkInc\um;$sdkInc\shared", \
+      "set LIB=$msvc\lib\x64;$sdkLib\ucrt\x64;$sdkLib\um\x64", \
+      'C:\nativelink\nativelink.exe %*' \
+    ) | Set-Content -Path C:\nativelink\start.cmd -Encoding ASCII
 
 COPY nativelink.exe C:/nativelink/nativelink.exe
 
 EXPOSE 50051/tcp 50052/tcp
 
-ENTRYPOINT ["C:\\nativelink\\nativelink.exe"]
+ENTRYPOINT ["cmd", "/C", "C:\\nativelink\\start.cmd"]

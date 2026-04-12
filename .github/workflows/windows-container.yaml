@@ -68,7 +68,7 @@ jobs:
       - name: Build Windows container image
         shell: powershell
         run: |
-          docker build --isolation=process `
+          docker build --isolation=process -m 4GB `
             -f Dockerfile.windows `
             -t ghcr.io/${{ github.repository_owner }}/nativelink:windows-ltsc2025 `
             .
