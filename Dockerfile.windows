@@ -31,7 +31,11 @@ RUN Invoke-WebRequest -Uri 'https://github.com/git-for-windows/git/releases/down
       -OutFile C:\portablegit.exe ; \
     Start-Process -Wait -FilePath C:\portablegit.exe -ArgumentList '-o', 'C:\git', '-y' ; \
     Remove-Item -Force C:\portablegit.exe ; \
-    Copy-Item C:\git\usr\bin\bash.exe C:\WINDOWS\system32\bash.exe
+    Copy-Item C:\git\usr\bin\bash.exe C:\WINDOWS\system32\bash.exe ; \
+    Copy-Item C:\git\usr\bin\msys-2.0.dll C:\WINDOWS\system32\msys-2.0.dll ; \
+    Copy-Item C:\git\usr\bin\msys-intl-8.dll C:\WINDOWS\system32\msys-intl-8.dll ; \
+    Copy-Item C:\git\usr\bin\msys-iconv-2.dll C:\WINDOWS\system32\msys-iconv-2.dll ; \
+    Copy-Item C:\git\usr\bin\msys-gcc_s-seh-1.dll C:\WINDOWS\system32\msys-gcc_s-seh-1.dll
 
 # Generate start.cmd with MSVC environment paths.
 # Done via a script file to avoid PowerShell quoting issues with semicolons
