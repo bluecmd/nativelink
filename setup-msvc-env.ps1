@@ -14,7 +14,7 @@ $sdkLib  = "C:\Program Files (x86)\Windows Kits\10\Lib\$sdkVer"
 
 $lines = @(
     '@echo off'
-    "set PATH=$msvc\bin\Hostx64\x64;%PATH%"
+    "set PATH=$msvc\bin\Hostx64\x64;C:\git\cmd;C:\git\usr\bin;C:\git\mingw64\bin;%PATH%"
     "set INCLUDE=$msvc\include;$sdkInc\ucrt;$sdkInc\um;$sdkInc\shared"
     "set LIB=$msvc\lib\x64;$sdkLib\ucrt\x64;$sdkLib\um\x64"
     'C:\nativelink\nativelink.exe %*'
