@@ -1646,8 +1646,23 @@ impl RunningActionImpl {
         arg: &OsStr,
         working_directory: &String,
     ) -> Result<PathBuf, Error> {
-        // If the program contains a slash, we treat it as a path and resolve it relative to the work directory.
-        Ok(if Path::new(arg).components().count() > 1 {
+        let path = Path::new(arg);
+        // Absolute paths (e.g. /usr/bin/bash or C:\WINDOWS\system32\bash.exe)
+        // are used as-is; relative multi-component paths are resolved against
+        // the work directory; bare command names are left for PATH lookup.
+        Ok(if path.is_absolute() {
+            if cfg!(target_os = "windows") {
+                dunce::canonicalize(path)
+            } else {
+                path.canonicalize()
+            }
+            .err_tip(|| {
+                format!(
+                    "Could not canonicalize absolute path for command root {}.",
+                    arg.to_string_lossy()
+                )
+            })?
+        } else if path.components().count() > 1 {
             let canonical_path = PathBuf::from(&self.work_directory)
                 .join(working_directory)
                 .join(arg);
