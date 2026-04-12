@@ -23,23 +23,12 @@ RUN Invoke-WebRequest -Uri https://aka.ms/vs/17/release/vs_buildtools.exe \
     Remove-Item -Force C:\vs_buildtools.exe ; \
     Remove-Item -Recurse -Force 'C:\Program Files (x86)\Microsoft Visual Studio\Installer' -ErrorAction SilentlyContinue
 
-# Build a startup wrapper that sets the MSVC environment, then execs nativelink.
-# We discover the MSVC version directory at image build time so the Dockerfile
-# does not need to hardcode a version like 14.42.34433.
-RUN New-Item -ItemType Directory -Force -Path C:\nativelink | Out-Null ; \
-    $msvcVer = (Get-ChildItem 'C:\BuildTools\VC\Tools\MSVC' -Directory | \
-                Select-Object -First 1).Name ; \
-    $sdkVer  = '10.0.26100.0' ; \
-    $msvc    = "C:\BuildTools\VC\Tools\MSVC\$msvcVer" ; \
-    $sdkInc  = "C:\Program Files (x86)\Windows Kits\10\Include\$sdkVer" ; \
-    $sdkLib  = "C:\Program Files (x86)\Windows Kits\10\Lib\$sdkVer" ; \
-    @( \
-      '@echo off', \
-      "set PATH=$msvc\bin\Hostx64\x64;%PATH%", \
-      "set INCLUDE=$msvc\include;$sdkInc\ucrt;$sdkInc\um;$sdkInc\shared", \
-      "set LIB=$msvc\lib\x64;$sdkLib\ucrt\x64;$sdkLib\um\x64", \
-      'C:\nativelink\nativelink.exe %*' \
-    ) | Set-Content -Path C:\nativelink\start.cmd -Encoding ASCII
+# Generate start.cmd with MSVC environment paths.
+# Done via a script file to avoid PowerShell quoting issues with semicolons
+# in the ENV-style paths (e.g. INCLUDE=...;...;...) when Docker flattens the
+# RUN command into a single -Command argument.
+COPY setup-msvc-env.ps1 C:/setup-msvc-env.ps1
+RUN & C:\setup-msvc-env.ps1 ; Remove-Item -Force C:\setup-msvc-env.ps1
 
 COPY nativelink.exe C:/nativelink/nativelink.exe
 
