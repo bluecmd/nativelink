@@ -21,7 +21,7 @@ jobs:
         shell: powershell
         run: |
           $release = Invoke-RestMethod `
-            -Uri "https://api.github.com/repos/bluecmd/nativelink/releases/tags/windows-prebuilt-v1" `
+            -Uri "https://api.github.com/repos/bluecmd/nativelink/releases/tags/windows-prebuilt-v2" `
             -Headers @{ Authorization = "Bearer $env:GITHUB_TOKEN" }
           $asset = $release.assets | Where-Object { $_.name -eq "nativelink.exe" }
           Write-Output "Downloading $($asset.browser_download_url) ($($asset.size) bytes)..."
