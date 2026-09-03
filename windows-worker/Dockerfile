@@ -40,6 +40,11 @@ RUN Invoke-WebRequest -Uri 'https://github.com/git-for-windows/git/releases/down
 COPY ewdk/ C:/ewdk/
 COPY ewdk-env.cmd C:/ewdk/env.cmd
 
+# Install the VC++ runtime DLLs system-wide (what vc_redist.x64.exe would
+# do) so binaries built with /MD, and Bazel's Windows test wrapper, run here.
+RUN Copy-Item C:\ewdk\redist\x64\*.dll C:\Windows\System32\ ; \
+    Get-ChildItem C:\Windows\System32\msvcp140.dll, C:\Windows\System32\vcruntime140.dll | Format-Table Name, Length
+
 # Prove the staged toolchain actually compiles, links and runs a Win32
 # program inside this image before we ship it.
 COPY smoke/ C:/smoke/

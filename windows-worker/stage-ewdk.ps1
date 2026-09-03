@@ -8,6 +8,7 @@
 #   <Dest>\sdk\Include\{ucrt,um,shared,winrt,cppwinrt,km,wdf}\
 #   <Dest>\sdk\Lib\{ucrt,um,km}\x64\  and  <Dest>\sdk\Lib\wdf\{kmdf,umdf}\x64\
 #   <Dest>\sdk\bin\x64\            rc.exe, mt.exe, signtool.exe, ...
+#   <Dest>\redist\x64\             VC++ runtime DLLs (msvcp140.dll, vcruntime140.dll, ...)
 #   <Dest>\VERSION.txt             EWDK / MSVC / SDK versions
 #
 # Only the x64-hosted, x64-targeting toolset is kept; the full EWDK ISO is
@@ -80,6 +81,17 @@ foreach ($d in 'kmdf', 'umdf') {
 
 Copy-Tree "$kits\bin\$sdkVer\x64" "$Dest\sdk\bin\x64"
 
+# The release VC++ runtime (the "Visual C++ Redistributable"), so that
+# binaries linked against the dynamic CRT (/MD), including Bazel's own
+# Windows test wrapper tw.exe/xml.exe, can run on the worker. The Dockerfile
+# places these in C:\Windows\System32. The version directory under Redist
+# differs from the toolset version (e.g. 14.50.35710 vs 14.50.35717).
+$crtDirs = @(Get-ChildItem -Path (Join-Path $msvc.FullName '..\..\..\Redist\MSVC\*\x64\Microsoft.VC*.CRT') -Directory)
+if ($crtDirs.Count -ne 1) {
+    throw "Expected exactly one x64 VC redist CRT directory, found $($crtDirs.Count): $($crtDirs.FullName -join ', ')"
+}
+Copy-Tree $crtDirs[0].FullName "$Dest\redist\x64"
+
 Copy-Item -LiteralPath (Join-Path $Source 'LICENSE.rtf') -Destination "$Dest\LICENSE.rtf"
 @(
     "EWDK: $ewdkVersion",
@@ -91,7 +103,8 @@ Copy-Item -LiteralPath (Join-Path $Source 'LICENSE.rtf') -Destination "$Dest\LIC
 foreach ($must in 'msvc\bin\Hostx64\x64\cl.exe', 'msvc\bin\Hostx64\x64\link.exe',
                   'msvc\bin\Hostx64\x64\lib.exe', 'msvc\include\vector',
                   'sdk\Include\um\windows.h', 'sdk\Lib\um\x64\kernel32.lib',
-                  'sdk\Lib\ucrt\x64\ucrt.lib', 'sdk\bin\x64\rc.exe') {
+                  'sdk\Lib\ucrt\x64\ucrt.lib', 'sdk\bin\x64\rc.exe',
+                  'redist\x64\msvcp140.dll', 'redist\x64\vcruntime140.dll') {
     if (-not (Test-Path -LiteralPath (Join-Path $Dest $must))) { throw "Staging incomplete: $must missing" }
 }
 
