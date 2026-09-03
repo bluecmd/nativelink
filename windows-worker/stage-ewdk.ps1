@@ -44,7 +44,7 @@ $ewdkVersion = (Get-Content -LiteralPath $versionFile | Select-Object -First 1).
 
 # The Visual Studio major version directory changes between EWDK releases
 # (2022 -> "2022", 2026 -> "18"), so discover it instead of hardcoding it.
-$msvcRoots = @(Get-ChildItem -Path (Join-Path $Source 'Program Files\Microsoft Visual Studio\*\BuildTools\VC\Tools\MSVC') -Directory)
+$msvcRoots = @(Get-ChildItem -Path (Join-Path $Source 'Program Files\Microsoft Visual Studio\*\BuildTools\VC\Tools\MSVC\*') -Directory)
 if ($msvcRoots.Count -ne 1) {
     throw "Expected exactly one MSVC toolset, found $($msvcRoots.Count): $($msvcRoots.FullName -join ', ')"
 }
