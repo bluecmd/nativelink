@@ -1,0 +1,2 @@
+# cmd.exe is happiest with CRLF batch files.
+*.cmd text eol=crlf
