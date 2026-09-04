@@ -649,7 +649,7 @@ pub async fn new_local_worker(
             max_size_bytes: cache_config.max_size_bytes,
             cache_root,
             experimental_subtree_caching: cache_config.experimental_subtree_caching,
-            experimental_junction_dir_names: cache_config.experimental_junction_dir_names.clone(),
+            experimental_junction_paths: cache_config.experimental_junction_paths.clone(),
             max_concurrent_fetches: cache_config.max_concurrent_fetches,
             experimental_get_tree_prefetch: cache_config.experimental_get_tree_prefetch,
         };

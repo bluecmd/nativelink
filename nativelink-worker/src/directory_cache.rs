@@ -93,10 +93,11 @@ pub struct DirectoryCacheConfig {
     /// enabling this. Default: false (root-only caching, existing behavior).
     pub experimental_subtree_caching: bool,
 
-    /// Directory names served from the subtree cache as a junction/symlink to
-    /// the cache entry instead of a per-file hardlink pass. See the
-    /// `DirectoryCacheConfig` in `nativelink-config` for the contract.
-    pub experimental_junction_dir_names: Vec<String>,
+    /// Paths (relative to the action's input root, e.g. "external") served
+    /// from the subtree cache as a junction/symlink to the cache entry instead
+    /// of a per-file hardlink pass. See the `DirectoryCacheConfig` in
+    /// `nativelink-config` for the contract.
+    pub experimental_junction_paths: Vec<String>,
     /// Maximum number of concurrent slow-store fetches across ALL directory
     /// constructions of this cache. Permits are held only across leaf I/O
     /// (directory-proto fetches, blob fetches/populates) and never across
@@ -133,7 +134,7 @@ impl Default for DirectoryCacheConfig {
             max_size_bytes: 10 * 1024 * 1024 * 1024, // 10 GB
             cache_root: std::env::temp_dir().join("nativelink_directory_cache"),
             experimental_subtree_caching: false,
-            experimental_junction_dir_names: Vec::new(),
+            experimental_junction_paths: Vec::new(),
             max_concurrent_fetches: DEFAULT_MAX_CONCURRENT_FETCHES,
             experimental_get_tree_prefetch: false,
         }
@@ -447,7 +448,7 @@ impl DirectoryCache {
         lease: Option<&dyn DigestLease>,
     ) -> Result<bool, Error> {
         let (hit, _size) = self
-            .get_or_create_entry(digest, dest_path, None, true, lease)
+            .get_or_create_entry(digest, dest_path, None, true, lease, Path::new(""))
             .await?;
         Ok(hit)
     }
@@ -472,6 +473,7 @@ impl DirectoryCache {
         protos: Option<&HashMap<DigestInfo, ProtoDirectory>>,
         prefetch_on_miss: bool,
         lease: Option<&dyn DigestLease>,
+        rel_path: &Path,
     ) -> Result<(bool, u64), Error> {
         self.maybe_log_summary();
         acquire_digest(lease, &digest);
@@ -507,7 +509,7 @@ impl DirectoryCache {
         // held until the end of this function — `forget_construction_lock`
         // only unmaps the Arc; any waiter already cloned it before blocking.
         let result = self
-            .construct_and_materialize(digest, dest_path, protos, prefetch_on_miss, lease)
+            .construct_and_materialize(digest, dest_path, protos, prefetch_on_miss, lease, rel_path)
             .await;
         self.forget_construction_lock(&digest).await;
         result
@@ -570,6 +572,7 @@ impl DirectoryCache {
         protos: Option<&HashMap<DigestInfo, ProtoDirectory>>,
         prefetch_on_miss: bool,
         lease: Option<&dyn DigestLease>,
+        rel_path: &Path,
     ) -> Result<(bool, u64), Error> {
         // Re-check: another task may have just constructed this digest while
         // we waited on the construction lock. If the entry turns out to be
@@ -612,7 +615,7 @@ impl DirectoryCache {
         let temp_path = self.allocate_scratch_path(TEMP_PREFIX);
         let mut temp_guard = ScratchGuard::new(temp_path.clone());
         let size = match self
-            .construct_directory(digest, &temp_path, protos, lease)
+            .construct_directory(digest, &temp_path, protos, lease, rel_path)
             .await
         {
             Ok(size) => size,
@@ -906,6 +909,7 @@ impl DirectoryCache {
         dest_path: &'a Path,
         protos: Option<&'a HashMap<DigestInfo, ProtoDirectory>>,
         lease: Option<&'a dyn DigestLease>,
+        rel_path: &'a Path,
     ) -> Pin<Box<dyn Future<Output = Result<u64, Error>> + Send + 'a>> {
         Box::pin(async move {
             debug!(?digest, ?dest_path, "Constructing directory");
@@ -964,7 +968,7 @@ impl DirectoryCache {
                     acquire_digest(lease, &dir_digest);
                 }
                 node_futures.push(Box::pin(
-                    self.create_subdirectory(dest_path, dir_node, protos, lease),
+                    self.create_subdirectory(dest_path, dir_node, protos, lease, rel_path),
                 ));
             }
             for symlink in &directory.symlinks {
@@ -1170,8 +1174,14 @@ impl DirectoryCache {
         dir_node: &DirectoryNode,
         protos: Option<&HashMap<DigestInfo, ProtoDirectory>>,
         lease: Option<&dyn DigestLease>,
+        parent_rel: &Path,
     ) -> Result<u64, Error> {
         let dir_path = parent.join(&dir_node.name);
+        // Path of this directory relative to the action's input root; the
+        // junction rule matches on it so that only the configured top-level
+        // input directories (never output directories such as
+        // bazel-out/.../bin/external) are shared by reference.
+        let rel_path = parent_rel.join(&dir_node.name);
         let digest =
             DigestInfo::try_from(dir_node.digest.clone().ok_or_else(|| {
                 make_err!(Code::InvalidArgument, "Directory node missing digest")
@@ -1183,16 +1193,16 @@ impl DirectoryCache {
         if self.config.experimental_subtree_caching
             && self
                 .config
-                .experimental_junction_dir_names
+                .experimental_junction_paths
                 .iter()
-                .any(|name| name == &dir_node.name)
+                .any(|p| Path::new(p) == rel_path.as_path())
         {
             // Junction mode: make sure the subtree has a cache entry, then
             // attach that entry to the tree under construction with ONE
             // directory link instead of one hardlink per file. The entry is
             // shared with every other tree that links it; the directory is
             // configured as read-only-by-contract (see the config docs).
-            let (hit, entry_path) = self.ensure_entry(digest, protos, lease).await?;
+            let (hit, entry_path) = self.ensure_entry(digest, protos, lease, &rel_path).await?;
             let counter = if hit {
                 &self.subtree_hits
             } else {
@@ -1214,7 +1224,7 @@ impl DirectoryCache {
             // through this method, so nested subtrees get their own entries
             // too (leaf-level reuse).
             let (hit, _size) = self
-                .get_or_create_entry(digest, &dir_path, protos, false, lease)
+                .get_or_create_entry(digest, &dir_path, protos, false, lease, &rel_path)
                 .await?;
             let counter = if hit {
                 &self.subtree_hits
@@ -1234,7 +1244,7 @@ impl DirectoryCache {
         }
 
         // Recursively construct subdirectory
-        self.construct_directory(digest, &dir_path, protos, lease)
+        self.construct_directory(digest, &dir_path, protos, lease, &rel_path)
             .await
     }
 
@@ -1251,13 +1261,14 @@ impl DirectoryCache {
         digest: DigestInfo,
         protos: Option<&HashMap<DigestInfo, ProtoDirectory>>,
         lease: Option<&dyn DigestLease>,
+        rel_path: &Path,
     ) -> Result<(bool, PathBuf), Error> {
         if let Some((path, _size, _pin)) = self.acquire_entry(&digest).await {
             return Ok((true, path));
         }
         let scratch = self.allocate_scratch_path(TEMP_PREFIX);
         let construct = self
-            .get_or_create_entry(digest, &scratch, protos, false, lease)
+            .get_or_create_entry(digest, &scratch, protos, false, lease, rel_path)
             .await;
         Self::remove_tree_best_effort(&scratch).await;
         construct?;
