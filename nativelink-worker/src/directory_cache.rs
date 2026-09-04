@@ -92,6 +92,11 @@ pub struct DirectoryCacheConfig {
     /// multiply the entry count, so `max_entries` should be raised when
     /// enabling this. Default: false (root-only caching, existing behavior).
     pub experimental_subtree_caching: bool,
+
+    /// Directory names served from the subtree cache as a junction/symlink to
+    /// the cache entry instead of a per-file hardlink pass. See the
+    /// `DirectoryCacheConfig` in `nativelink-config` for the contract.
+    pub experimental_junction_dir_names: Vec<String>,
     /// Maximum number of concurrent slow-store fetches across ALL directory
     /// constructions of this cache. Permits are held only across leaf I/O
     /// (directory-proto fetches, blob fetches/populates) and never across
@@ -128,6 +133,7 @@ impl Default for DirectoryCacheConfig {
             max_size_bytes: 10 * 1024 * 1024 * 1024, // 10 GB
             cache_root: std::env::temp_dir().join("nativelink_directory_cache"),
             experimental_subtree_caching: false,
+            experimental_junction_dir_names: Vec::new(),
             max_concurrent_fetches: DEFAULT_MAX_CONCURRENT_FETCHES,
             experimental_get_tree_prefetch: false,
         }
@@ -237,6 +243,8 @@ pub struct DirectoryCache {
     /// subtree's own `Directory` digest. Only ever non-zero when
     /// `experimental_subtree_caching` is enabled.
     subtree_hits: AtomicU64,
+    /// Count of subtree hits served as a junction/symlink to the cache entry.
+    junction_links: AtomicU64,
     /// Count of subtree constructions that could not be served from the
     /// cache. Only ever non-zero when `experimental_subtree_caching` is
     /// enabled.
@@ -311,6 +319,7 @@ impl DirectoryCache {
             clonefile_hits: AtomicU64::new(0),
             hardlink_hits: AtomicU64::new(0),
             subtree_hits: AtomicU64::new(0),
+            junction_links: AtomicU64::new(0),
             subtree_misses: AtomicU64::new(0),
             evictions: AtomicU64::new(0),
             scratch_seq: AtomicU64::new(0),
@@ -391,6 +400,8 @@ impl DirectoryCache {
             hardlink_hits = self.hardlink_hits.load(Ordering::Relaxed),
             subtree_hits = self.subtree_hits.load(Ordering::Relaxed),
             subtree_misses = self.subtree_misses.load(Ordering::Relaxed),
+
+            junction_links = self.junction_links.load(Ordering::Relaxed),
             evictions = self.evictions.load(Ordering::Relaxed),
             entries = self.map_entries.load(Ordering::Relaxed),
             total_size_bytes = self.map_size_bytes.load(Ordering::Relaxed),
@@ -1169,6 +1180,31 @@ impl DirectoryCache {
 
         trace!(?dir_path, ?digest, "Creating subdirectory");
 
+        if self.config.experimental_subtree_caching
+            && self
+                .config
+                .experimental_junction_dir_names
+                .iter()
+                .any(|name| name == &dir_node.name)
+        {
+            // Junction mode: make sure the subtree has a cache entry, then
+            // attach that entry to the tree under construction with ONE
+            // directory link instead of one hardlink per file. The entry is
+            // shared with every other tree that links it; the directory is
+            // configured as read-only-by-contract (see the config docs).
+            let (hit, entry_path) = self.ensure_entry(digest, protos, lease).await?;
+            let counter = if hit {
+                &self.subtree_hits
+            } else {
+                &self.subtree_misses
+            };
+            counter.fetch_add(1, Ordering::Relaxed);
+            self.junction_links.fetch_add(1, Ordering::Relaxed);
+            create_dir_link(&entry_path, &dir_path).await?;
+            trace!(?dir_path, ?entry_path, hit, "Linked subtree to cache entry");
+            return Ok(0);
+        }
+
         if self.config.experimental_subtree_caching {
             // Subtree caching: look the subtree up in (and insert it into)
             // the cache by its own digest through the same core flow root
@@ -1200,6 +1236,38 @@ impl DirectoryCache {
         // Recursively construct subdirectory
         self.construct_directory(digest, &dir_path, protos, lease)
             .await
+    }
+
+    /// Returns the on-disk path of the cache entry for `digest`, constructing
+    /// the entry first if it does not exist. Returns `(hit, path)`.
+    ///
+    /// A miss goes through the normal construct-and-materialize flow with a
+    /// throwaway destination (the materialized copy is removed again), which
+    /// keeps single-flight, eviction accounting and leasing identical to the
+    /// hardlink path. The returned path is not pinned: callers that link to
+    /// it rely on the entry staying resident (see the config docs).
+    async fn ensure_entry(
+        &self,
+        digest: DigestInfo,
+        protos: Option<&HashMap<DigestInfo, ProtoDirectory>>,
+        lease: Option<&dyn DigestLease>,
+    ) -> Result<(bool, PathBuf), Error> {
+        if let Some((path, _size, _pin)) = self.acquire_entry(&digest).await {
+            return Ok((true, path));
+        }
+        let scratch = self.allocate_scratch_path(TEMP_PREFIX);
+        let construct = self
+            .get_or_create_entry(digest, &scratch, protos, false, lease)
+            .await;
+        Self::remove_tree_best_effort(&scratch).await;
+        construct?;
+        let (path, _size, _pin) = self.acquire_entry(&digest).await.ok_or_else(|| {
+            make_err!(
+                Code::Internal,
+                "Directory cache entry {digest:?} missing right after construction"
+            )
+        })?;
+        Ok((false, path))
     }
 
     /// Creates a symlink from a `SymlinkNode`
@@ -1458,6 +1526,39 @@ pub struct CacheStats {
     /// the cache is thrashing and `max_entries`/`max_size_bytes` should be
     /// raised.
     pub evictions: u64,
+}
+
+/// Attaches `target` (an existing directory) at `link` with a single
+/// directory-level link: an NTFS junction on Windows (no privilege needed,
+/// unlike directory symlinks), a symlink elsewhere. Used by the junction
+/// mode of subtree caching.
+#[cfg(windows)]
+async fn create_dir_link(target: &Path, link: &Path) -> Result<(), Error> {
+    let target = target.to_path_buf();
+    let link = link.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        // Junction targets must be absolute, normalized paths.
+        let target = dunce::canonicalize(&target).map_err(|e| {
+            make_err!(Code::Internal, "Could not canonicalize {}: {e}", target.display())
+        })?;
+        junction::create(&target, &link).map_err(|e| {
+            make_err!(
+                Code::Internal,
+                "Failed to create junction {} -> {}: {e}",
+                link.display(),
+                target.display()
+            )
+        })
+    })
+    .await
+    .map_err(|e| make_err!(Code::Internal, "create_dir_link task failed: {e:?}"))?
+}
+
+#[cfg(not(windows))]
+async fn create_dir_link(target: &Path, link: &Path) -> Result<(), Error> {
+    fs::symlink(target, link)
+        .await
+        .err_tip(|| format!("Failed to create directory symlink {} -> {}", link.display(), target.display()))
 }
 
 #[cfg(test)]
