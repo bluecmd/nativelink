@@ -64,6 +64,9 @@ libc = { version = "0.2.183", default-features = false }
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = { version = "0.2.183", default-features = false }
 
+[target."cfg(windows)".dependencies]
+junction = "1"
+
 [dev-dependencies]
 nativelink-macro = { path = "../nativelink-macro" }
 

@@ -284,7 +284,27 @@ fn hardlink_directory_tree_recursive<'a>(
 
                 #[cfg(windows)]
                 {
-                    if target.is_dir() {
+                    use std::os::windows::fs::FileTypeExt;
+                    let file_type = metadata.file_type();
+                    if !file_type.is_symlink_dir() && !file_type.is_symlink_file() {
+                        // A reparse point that is neither kind of symlink is a
+                        // junction (mount point), e.g. a directory-cache
+                        // subtree attached in junction mode. Recreate it as a
+                        // junction to the same target; recursing into it
+                        // would hardlink the whole shared subtree.
+                        let (t, l) = (target.clone(), dst_path.clone());
+                        tokio::task::spawn_blocking(move || junction::create(&t, &l))
+                            .await
+                            .map_err(|e| make_err!(Code::Internal, "junction task failed: {e:?}"))?
+                            .map_err(|e| {
+                                make_err!(
+                                    Code::Internal,
+                                    "Failed to create junction {} -> {}: {e}",
+                                    dst_path.display(),
+                                    target.display()
+                                )
+                            })?;
+                    } else if target.is_dir() {
                         fs::symlink_dir(&target, &dst_path).await.err_tip(|| {
                             format!("Failed to create directory symlink: {}", dst_path.display())
                         })?;
