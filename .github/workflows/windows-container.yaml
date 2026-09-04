@@ -1,0 +1,145 @@
+name: Build and Push Windows Container
+
+# Builds the NativeLink Windows worker image with the Enterprise WDK (EWDK)
+# as the C++ toolchain. See windows-worker/Dockerfile for the image layout.
+#
+# The EWDK ISO is ~20 GB; it is downloaded, mounted and the x64 subset is
+# staged into the docker build context (~1.3 GB) by stage-ewdk.ps1.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ewdk_url:
+        description: "EWDK ISO URL (default: Windows 11 26H1 EWDK, VS 2026 Build Tools 18.3)"
+        default: "https://go.microsoft.com/fwlink/?LinkId=2371663"
+        required: false
+      nativelink_release:
+        description: "GitHub release tag of this repo holding nativelink.exe"
+        default: "windows-prebuilt-v3"
+        required: false
+  push:
+    tags:
+      - 'windows-ewdk-v*'
+
+env:
+  EWDK_URL: ${{ inputs.ewdk_url || 'https://go.microsoft.com/fwlink/?LinkId=2371663' }}
+  NATIVELINK_RELEASE: ${{ inputs.nativelink_release || 'windows-prebuilt-v3' }}
+  IMAGE: ghcr.io/${{ github.repository_owner }}/nativelink
+
+jobs:
+  build-and-push:
+    runs-on: windows-2025
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Pick a scratch drive
+        id: scratch
+        shell: powershell
+        run: |
+          Get-PSDrive -PSProvider FileSystem | Format-Table Name, @{n='FreeGB';e={[math]::Round($_.Free/1GB)}}, @{n='UsedGB';e={[math]::Round($_.Used/1GB)}}
+          $best = Get-PSDrive -PSProvider FileSystem | Where-Object { $_.Free -gt 0 } |
+                  Sort-Object Free -Descending | Select-Object -First 1
+          if ($best.Free -lt 28GB) {
+            throw "Need ~28 GB scratch space for the EWDK ISO + staging, largest drive has $([math]::Round($best.Free/1GB)) GB"
+          }
+          $scratch = Join-Path $best.Root 'ewdk-build'
+          New-Item -ItemType Directory -Force -Path $scratch | Out-Null
+          Write-Output "Using scratch dir $scratch"
+          "SCRATCH=$scratch" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Download EWDK ISO
+        shell: powershell
+        run: |
+          $iso = Join-Path $env:SCRATCH 'ewdk.iso'
+          Write-Output "Downloading $env:EWDK_URL ..."
+          & curl.exe -fsSL --retry 5 --retry-delay 10 -o $iso "$env:EWDK_URL"
+          if ($LASTEXITCODE -ne 0) { throw "curl failed with $LASTEXITCODE" }
+          $size = (Get-Item $iso).Length
+          Write-Output ("Downloaded {0:N0} MiB" -f ($size / 1MB))
+          if ($size -lt 5GB) { throw "ISO suspiciously small, did the fwlink change?" }
+
+      - name: Mount ISO and stage the EWDK subset
+        shell: powershell
+        run: |
+          $iso = Join-Path $env:SCRATCH 'ewdk.iso'
+          $img = Mount-DiskImage -ImagePath $iso -StorageType ISO -PassThru
+          $letter = ($img | Get-Volume).DriveLetter
+          if (-not $letter) { throw "Mounted ISO got no drive letter" }
+          Write-Output "ISO mounted at ${letter}:"
+          try {
+            .\windows-worker\stage-ewdk.ps1 -Source "${letter}:\" -Dest (Join-Path $env:SCRATCH 'build-context\ewdk')
+          } finally {
+            Dismount-DiskImage -ImagePath $iso | Out-Null
+          }
+          Remove-Item -Force $iso
+
+      - name: Assemble the build context
+        shell: powershell
+        run: |
+          $ctx = Join-Path $env:SCRATCH 'build-context'
+          Copy-Item windows-worker\ewdk-env.cmd $ctx\
+          Copy-Item windows-worker\start.cmd $ctx\
+          Copy-Item -Recurse windows-worker\smoke $ctx\smoke
+          $release = Invoke-RestMethod `
+            -Uri "https://api.github.com/repos/${{ github.repository }}/releases/tags/$env:NATIVELINK_RELEASE" `
+            -Headers @{ Authorization = "Bearer $env:GITHUB_TOKEN" }
+          $asset = $release.assets | Where-Object { $_.name -eq "nativelink.exe" }
+          Write-Output "Downloading $($asset.browser_download_url) ($($asset.size) bytes)..."
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $ctx\nativelink.exe `
+            -Headers @{ Authorization = "Bearer $env:GITHUB_TOKEN" }
+          Get-ChildItem $ctx
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Ensure Docker is in Windows containers mode
+        shell: powershell
+        run: |
+          Start-Service Docker -ErrorAction SilentlyContinue
+          $timeout = 60
+          $elapsed = 0
+          while ($elapsed -lt $timeout) {
+            try {
+              $info = docker info 2>&1
+              if ($info -match "OS Type:\s*windows" -or $info -match "OSType:\s*windows") {
+                Write-Output "Docker is in Windows containers mode."
+                break
+              }
+            } catch {
+              Write-Output "Docker not ready yet: $_"
+            }
+            Start-Sleep -Seconds 5
+            $elapsed += 5
+          }
+          docker info
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build Windows container image
+        shell: powershell
+        run: |
+          $short = "${{ github.sha }}".Substring(0, 8)
+          docker build --isolation=process -m 4GB `
+            -f windows-worker\Dockerfile `
+            -t "${env:IMAGE}:windows-ltsc2025-ewdk" `
+            -t "${env:IMAGE}:windows-ltsc2025-ewdk-$short" `
+            (Join-Path $env:SCRATCH 'build-context')
+          if ($LASTEXITCODE -ne 0) { throw "docker build failed" }
+
+      - name: Push to GHCR
+        shell: powershell
+        run: |
+          $short = "${{ github.sha }}".Substring(0, 8)
+          docker push "${env:IMAGE}:windows-ltsc2025-ewdk"
+          docker push "${env:IMAGE}:windows-ltsc2025-ewdk-$short"
+          Write-Output "Pushed: ${env:IMAGE}:windows-ltsc2025-ewdk and :windows-ltsc2025-ewdk-$short"
