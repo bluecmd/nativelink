@@ -1117,7 +1117,8 @@ pub struct DirectoryCacheConfig {
     #[serde(default)]
     pub experimental_subtree_caching: bool,
 
-    /// Optional and experimental: names of input directories that, when
+    /// Optional and experimental: paths, relative to the action's input root
+    /// (for Bazel: "external"), of input directories that, when
     /// `experimental_subtree_caching` serves them from the cache, are attached
     /// to the tree being built as a directory link (an NTFS junction on
     /// Windows, a symlink elsewhere) pointing at the shared cache entry,
@@ -1125,16 +1126,17 @@ pub struct DirectoryCacheConfig {
     /// file, which matters on Windows where a hardlink costs milliseconds and
     /// a hermetic toolchain repository is thousands of files.
     ///
-    /// Only use this for directories that actions never write into, such as
-    /// Bazel's `external` (external repositories are inputs only; outputs go
-    /// under `bazel-out`). The linked entry is shared by every action that
+    /// Only list directories that actions never write into, such as Bazel's
+    /// top-level `external` (external repositories are inputs only; outputs
+    /// go under `bazel-out`, including `bazel-out/.../bin/external`, which
+    /// this option does not match because the path is anchored at the root). The linked entry is shared by every action that
     /// uses it and is not pinned for the action's lifetime, so it must not
     /// be evicted while in use: keep `max_size_bytes` comfortably above the
     /// working set.
     ///
     /// Default: [] (disabled)
     #[serde(default)]
-    pub experimental_junction_dir_names: Vec<String>,
+    pub experimental_junction_paths: Vec<String>,
 
     /// Maximum number of concurrent slow-store fetches across ALL directory
     /// constructions of this cache. This bound protects backing stores from
