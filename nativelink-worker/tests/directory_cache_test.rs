@@ -1645,3 +1645,211 @@ async fn get_tree_prefetch_follows_server_pagination() -> Result<(), Error> {
 
     Ok(())
 }
+
+/// Seeds one `Directory` proto into the slow store under a fake digest and
+/// returns that digest, so a nested input tree can be built bottom-up.
+async fn put_dir(
+    store: &MemoryStore,
+    seed: u8,
+    files: Vec<FileNode>,
+    directories: Vec<DirectoryNode>,
+) -> Result<DigestInfo, Error> {
+    let bytes = ProtoDirectory {
+        files,
+        directories,
+        symlinks: vec![],
+        node_properties: None,
+    }
+    .encode_to_vec();
+    let digest = DigestInfo::new([seed; 32], bytes.len() as u64);
+    store.update_oneshot(digest, Bytes::from(bytes)).await?;
+    Ok(digest)
+}
+
+/// The input tree rules_rust produces on a remote worker: the toolchain it
+/// re-exports per configuration lives under bazel-out/<cfg>/bin/external/,
+/// next to a top-level external/ repository. Returns (root digest, contents
+/// of the toolchain file).
+async fn rules_rust_shaped_tree(store: &MemoryStore) -> Result<(DigestInfo, Vec<u8>), Error> {
+    let rustc = b"rustc.exe bytes".to_vec();
+    let rustc_digest = DigestInfo::new([0x41u8; 32], rustc.len() as u64);
+    store
+        .update_oneshot(rustc_digest, Bytes::from(rustc.clone()))
+        .await?;
+    let file = |name: &str| FileNode {
+        name: name.to_string(),
+        digest: Some(rustc_digest.into()),
+        is_executable: true,
+        node_properties: None,
+    };
+    let child = |name: &str, digest: DigestInfo| DirectoryNode {
+        name: name.to_string(),
+        digest: Some(digest.into()),
+    };
+    let toolchain = put_dir(store, 0x42, vec![file("rustc")], vec![]).await?;
+    let external_out = put_dir(
+        store,
+        0x43,
+        vec![],
+        vec![child("rules_rust++rust+rw-1_tools", toolchain)],
+    )
+    .await?;
+    let bin = put_dir(store, 0x44, vec![], vec![child("external", external_out)]).await?;
+    let cfg = put_dir(store, 0x45, vec![], vec![child("bin", bin)]).await?;
+    let bazel_out = put_dir(store, 0x46, vec![], vec![child("k8-opt-exec", cfg)]).await?;
+    let external_top = put_dir(store, 0x47, vec![file("tool")], vec![]).await?;
+    let root = put_dir(
+        store,
+        0x48,
+        vec![],
+        vec![
+            child("bazel-out", bazel_out),
+            child("external", external_top),
+        ],
+    )
+    .await?;
+    Ok((root, rustc))
+}
+
+const TOOLCHAIN_REL: &str = "bazel-out/k8-opt-exec/bin/external/rules_rust++rust+rw-1_tools";
+const TOOLCHAIN_PATTERN: &str = "bazel-out/*/bin/external/rules_rust++rust+*";
+
+async fn junction_cache(store: Arc<MemoryStore>, paths: &[&str]) -> Result<DirectoryCache, Error> {
+    DirectoryCache::new(
+        DirectoryCacheConfig {
+            cache_root: make_temp_path("directory_cache").into(),
+            experimental_subtree_caching: true,
+            experimental_junction_paths: paths.iter().map(|p| (*p).to_string()).collect(),
+            ..Default::default()
+        },
+        make_cas_store(store).await,
+    )
+    .await
+}
+
+/// On Unix the junction is a directory symlink, so the test can tell a
+/// by-reference attachment from a materialized copy by the dest's file type.
+fn is_dir_link(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+/// A junction pattern attaches a toolchain that Bazel placed under
+/// bazel-out/<cfg>/bin/external/ by reference, when the action's outputs lie
+/// elsewhere. This is what keeps a rules_rust build from materializing a
+/// ~600 MB rustc tree per action.
+#[nativelink_test]
+async fn junction_pattern_shares_nested_toolchain_when_outputs_elsewhere() -> Result<(), Error> {
+    let store = MemoryStore::new(&MemorySpec::default());
+    let (root, rustc) = rules_rust_shaped_tree(&store).await?;
+    let cache = junction_cache(store, &[TOOLCHAIN_PATTERN]).await?;
+    let working = PathBuf::from(make_temp_path("working_directory"));
+    tokio::fs::create_dir_all(&working).await?;
+
+    let dest = working.join("action");
+    let outputs = [PathBuf::from(
+        "bazel-out/k8-opt/bin/external/mycrate/libmycrate.rlib",
+    )];
+    assert!(
+        !cache
+            .get_or_create_for_action(root, &dest, None, &outputs)
+            .await?
+    );
+
+    let stats = cache.stats().await;
+    assert_eq!(
+        stats.junction_links, 1,
+        "the toolchain subtree is attached by reference"
+    );
+    assert!(
+        is_dir_link(&dest.join(TOOLCHAIN_REL)),
+        "toolchain directory must be a link into the cache, not a copy"
+    );
+    assert_eq!(
+        tokio::fs::read(dest.join(TOOLCHAIN_REL).join("rustc")).await?,
+        rustc
+    );
+
+    // A second action with the same input root is a root-level cache hit:
+    // the whole cached tree is reproduced by `hardlink_directory_tree`, which
+    // recreates the link as a link rather than constructing the subtree
+    // again. So no new junction is *created* (the counter stays at 1), but
+    // the second action still shares the toolchain by reference.
+    let dest_two = working.join("action_two");
+    assert!(
+        cache
+            .get_or_create_for_action(root, &dest_two, None, &outputs)
+            .await?
+    );
+    assert_eq!(cache.stats().await.junction_links, 1);
+    assert!(
+        is_dir_link(&dest_two.join(TOOLCHAIN_REL)),
+        "a root cache hit must reproduce the link, not expand it into a copy"
+    );
+    assert_eq!(
+        tokio::fs::read(dest_two.join(TOOLCHAIN_REL).join("rustc")).await?,
+        rustc
+    );
+    Ok(())
+}
+
+/// The safety rule behind anchoring: a subtree the action declares an output
+/// under is never shared, or the action would write into a cache entry every
+/// other action links. Same tree and pattern; the only change is the output.
+#[nativelink_test]
+async fn junction_pattern_refuses_subtree_holding_an_output() -> Result<(), Error> {
+    let store = MemoryStore::new(&MemorySpec::default());
+    let (root, rustc) = rules_rust_shaped_tree(&store).await?;
+    let cache = junction_cache(store, &[TOOLCHAIN_PATTERN]).await?;
+    let working = PathBuf::from(make_temp_path("working_directory"));
+    tokio::fs::create_dir_all(&working).await?;
+
+    let dest = working.join("action");
+    let outputs = [PathBuf::from(TOOLCHAIN_REL).join("generated.rs")];
+    cache
+        .get_or_create_for_action(root, &dest, None, &outputs)
+        .await?;
+
+    assert_eq!(
+        cache.stats().await.junction_links,
+        0,
+        "an output lives under it"
+    );
+    assert!(
+        !is_dir_link(&dest.join(TOOLCHAIN_REL)),
+        "must be a private, writable directory"
+    );
+    assert_eq!(
+        tokio::fs::read(dest.join(TOOLCHAIN_REL).join("rustc")).await?,
+        rustc
+    );
+    Ok(())
+}
+
+/// Without a Command there are no known outputs, so patterns must not apply
+/// -- but a literal entry keeps working exactly as before: `get_or_create`
+/// still attaches top-level `external` by reference and nothing else.
+#[nativelink_test]
+async fn junction_patterns_need_known_outputs_but_literals_do_not() -> Result<(), Error> {
+    let store = MemoryStore::new(&MemorySpec::default());
+    let (root, _rustc) = rules_rust_shaped_tree(&store).await?;
+    let cache = junction_cache(store, &["external", TOOLCHAIN_PATTERN]).await?;
+    let working = PathBuf::from(make_temp_path("working_directory"));
+    tokio::fs::create_dir_all(&working).await?;
+
+    let dest = working.join("action");
+    cache.get_or_create(root, &dest).await?;
+
+    assert_eq!(
+        cache.stats().await.junction_links,
+        1,
+        "only the literal applies"
+    );
+    assert!(is_dir_link(&dest.join("external")));
+    assert!(
+        !is_dir_link(&dest.join(TOOLCHAIN_REL)),
+        "a pattern must not fire when the outputs are unknown"
+    );
+    Ok(())
+}

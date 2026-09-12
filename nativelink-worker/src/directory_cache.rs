@@ -93,9 +93,11 @@ pub struct DirectoryCacheConfig {
     /// enabling this. Default: false (root-only caching, existing behavior).
     pub experimental_subtree_caching: bool,
 
-    /// Paths (relative to the action's input root, e.g. "external") served
+    /// Paths (relative to the action's input root, e.g. "external", or
+    /// patterns such as "bazel-out/*/bin/external/rules_rust++rust+*") served
     /// from the subtree cache as a junction/symlink to the cache entry instead
-    /// of a per-file hardlink pass. See the `DirectoryCacheConfig` in
+    /// of a per-file hardlink pass. Never applied to a subtree the action
+    /// declares an output under. See the `DirectoryCacheConfig` in
     /// `nativelink-config` for the contract.
     pub experimental_junction_paths: Vec<String>,
     /// Maximum number of concurrent slow-store fetches across ALL directory
@@ -125,6 +127,63 @@ fn acquire_digest(lease: Option<&dyn DigestLease>, digest: &DigestInfo) {
     if let Some(lease) = lease {
         lease.acquire(digest);
     }
+}
+
+/// What an action may safely share by reference while its input tree is
+/// being built: its declared output paths, relative to the input root.
+///
+/// `None` means the caller does not know them (the plain
+/// [`DirectoryCache::get_or_create`] API). Junction *patterns* are then never
+/// applied, only literal `experimental_junction_paths` entries are, because
+/// attaching a subtree the action will write into would send its outputs
+/// into a cache entry shared with every other action that links it.
+#[derive(Clone, Copy, Default)]
+struct JunctionContext<'a> {
+    outputs: Option<&'a [PathBuf]>,
+}
+
+/// Matches one `experimental_junction_paths` entry against a path relative to
+/// the input root, component by component. `*` matches exactly one
+/// component, a component ending in `*` matches by prefix, anything else
+/// must match exactly, and the entry must consume the whole path. So
+/// `bazel-out/*/bin/external/rules_rust++rust+*` matches
+/// `bazel-out/k8-opt-exec/bin/external/rules_rust++rust+rw-1_tools` and
+/// neither its parent nor anything beneath it.
+fn junction_path_matches(pattern: &str, rel_path: &Path) -> bool {
+    let mut components = rel_path.iter().map(|c| c.to_string_lossy());
+    for want in pattern.split('/').filter(|p| !p.is_empty()) {
+        let Some(have) = components.next() else {
+            return false;
+        };
+        let ok = if want == "*" {
+            true
+        } else if let Some(prefix) = want.strip_suffix('*') {
+            have.starts_with(prefix)
+        } else {
+            want == have
+        };
+        if !ok {
+            return false;
+        }
+    }
+    components.next().is_none()
+}
+
+/// Whether the subtree at `rel_path` may be attached by reference. A junction
+/// shares one on-disk tree between every action that links it, so the rule
+/// is: some configured entry matches, and no declared output lies under the
+/// subtree. Patterns (entries containing `*`) additionally require the
+/// outputs to be known at all; see [`JunctionContext`].
+fn should_junction(patterns: &[String], rel_path: &Path, junction: JunctionContext<'_>) -> bool {
+    let matched = patterns.iter().any(|p| {
+        (junction.outputs.is_some() || !p.contains('*')) && junction_path_matches(p, rel_path)
+    });
+    matched
+        && !junction
+            .outputs
+            .unwrap_or(&[])
+            .iter()
+            .any(|out| out.starts_with(rel_path))
 }
 
 impl Default for DirectoryCacheConfig {
@@ -401,7 +460,6 @@ impl DirectoryCache {
             hardlink_hits = self.hardlink_hits.load(Ordering::Relaxed),
             subtree_hits = self.subtree_hits.load(Ordering::Relaxed),
             subtree_misses = self.subtree_misses.load(Ordering::Relaxed),
-
             junction_links = self.junction_links.load(Ordering::Relaxed),
             evictions = self.evictions.load(Ordering::Relaxed),
             entries = self.map_entries.load(Ordering::Relaxed),
@@ -448,7 +506,42 @@ impl DirectoryCache {
         lease: Option<&dyn DigestLease>,
     ) -> Result<bool, Error> {
         let (hit, _size) = self
-            .get_or_create_entry(digest, dest_path, None, true, lease, Path::new(""))
+            .get_or_create_entry(
+                digest,
+                dest_path,
+                None,
+                true,
+                lease,
+                Path::new(""),
+                JunctionContext::default(),
+            )
+            .await?;
+        Ok(hit)
+    }
+
+    /// Like [`Self::get_or_create_with_lease`], for an action whose declared
+    /// `outputs` (relative to the input root) are known. That is what lets
+    /// `experimental_junction_paths` patterns apply: a subtree is attached by
+    /// reference only when none of `outputs` lies under it.
+    pub async fn get_or_create_for_action(
+        &self,
+        digest: DigestInfo,
+        dest_path: &Path,
+        lease: Option<&dyn DigestLease>,
+        outputs: &[PathBuf],
+    ) -> Result<bool, Error> {
+        let (hit, _size) = self
+            .get_or_create_entry(
+                digest,
+                dest_path,
+                None,
+                true,
+                lease,
+                Path::new(""),
+                JunctionContext {
+                    outputs: Some(outputs),
+                },
+            )
             .await?;
         Ok(hit)
     }
@@ -474,6 +567,7 @@ impl DirectoryCache {
         prefetch_on_miss: bool,
         lease: Option<&dyn DigestLease>,
         rel_path: &Path,
+        junction: JunctionContext<'_>,
     ) -> Result<(bool, u64), Error> {
         self.maybe_log_summary();
         acquire_digest(lease, &digest);
@@ -509,7 +603,15 @@ impl DirectoryCache {
         // held until the end of this function — `forget_construction_lock`
         // only unmaps the Arc; any waiter already cloned it before blocking.
         let result = self
-            .construct_and_materialize(digest, dest_path, protos, prefetch_on_miss, lease, rel_path)
+            .construct_and_materialize(
+                digest,
+                dest_path,
+                protos,
+                prefetch_on_miss,
+                lease,
+                rel_path,
+                junction,
+            )
             .await;
         self.forget_construction_lock(&digest).await;
         result
@@ -573,6 +675,7 @@ impl DirectoryCache {
         prefetch_on_miss: bool,
         lease: Option<&dyn DigestLease>,
         rel_path: &Path,
+        junction: JunctionContext<'_>,
     ) -> Result<(bool, u64), Error> {
         // Re-check: another task may have just constructed this digest while
         // we waited on the construction lock. If the entry turns out to be
@@ -615,7 +718,7 @@ impl DirectoryCache {
         let temp_path = self.allocate_scratch_path(TEMP_PREFIX);
         let mut temp_guard = ScratchGuard::new(temp_path.clone());
         let size = match self
-            .construct_directory(digest, &temp_path, protos, lease, rel_path)
+            .construct_directory(digest, &temp_path, protos, lease, rel_path, junction)
             .await
         {
             Ok(size) => size,
@@ -910,6 +1013,7 @@ impl DirectoryCache {
         protos: Option<&'a HashMap<DigestInfo, ProtoDirectory>>,
         lease: Option<&'a dyn DigestLease>,
         rel_path: &'a Path,
+        junction: JunctionContext<'a>,
     ) -> Pin<Box<dyn Future<Output = Result<u64, Error>> + Send + 'a>> {
         Box::pin(async move {
             debug!(?digest, ?dest_path, "Constructing directory");
@@ -967,9 +1071,9 @@ impl DirectoryCache {
                 {
                     acquire_digest(lease, &dir_digest);
                 }
-                node_futures.push(Box::pin(
-                    self.create_subdirectory(dest_path, dir_node, protos, lease, rel_path),
-                ));
+                node_futures.push(Box::pin(self.create_subdirectory(
+                    dest_path, dir_node, protos, lease, rel_path, junction,
+                )));
             }
             for symlink in &directory.symlinks {
                 node_futures.push(Box::pin(async move {
@@ -1175,12 +1279,16 @@ impl DirectoryCache {
         protos: Option<&HashMap<DigestInfo, ProtoDirectory>>,
         lease: Option<&dyn DigestLease>,
         parent_rel: &Path,
+        junction: JunctionContext<'_>,
     ) -> Result<u64, Error> {
         let dir_path = parent.join(&dir_node.name);
-        // Path of this directory relative to the action's input root; the
-        // junction rule matches on it so that only the configured top-level
-        // input directories (never output directories such as
-        // bazel-out/.../bin/external) are shared by reference.
+        // Path of this directory relative to the action's input root. The
+        // junction rule matches the configured entries against it and then
+        // refuses any subtree the action declares an output under, so a
+        // toolchain repository can be shared by reference from wherever
+        // Bazel placed it (top-level external/, or bazel-out/<cfg>/bin/
+        // external/ for one that a rule copies per configuration) while a
+        // directory an action writes into is always materialized privately.
         let rel_path = parent_rel.join(&dir_node.name);
         let digest =
             DigestInfo::try_from(dir_node.digest.clone().ok_or_else(|| {
@@ -1191,18 +1299,20 @@ impl DirectoryCache {
         trace!(?dir_path, ?digest, "Creating subdirectory");
 
         if self.config.experimental_subtree_caching
-            && self
-                .config
-                .experimental_junction_paths
-                .iter()
-                .any(|p| Path::new(p) == rel_path.as_path())
+            && should_junction(
+                &self.config.experimental_junction_paths,
+                &rel_path,
+                junction,
+            )
         {
             // Junction mode: make sure the subtree has a cache entry, then
             // attach that entry to the tree under construction with ONE
             // directory link instead of one hardlink per file. The entry is
             // shared with every other tree that links it; the directory is
             // configured as read-only-by-contract (see the config docs).
-            let (hit, entry_path) = self.ensure_entry(digest, protos, lease, &rel_path).await?;
+            let (hit, entry_path) = self
+                .ensure_entry(digest, protos, lease, &rel_path, junction)
+                .await?;
             let counter = if hit {
                 &self.subtree_hits
             } else {
@@ -1224,7 +1334,7 @@ impl DirectoryCache {
             // through this method, so nested subtrees get their own entries
             // too (leaf-level reuse).
             let (hit, _size) = self
-                .get_or_create_entry(digest, &dir_path, protos, false, lease, &rel_path)
+                .get_or_create_entry(digest, &dir_path, protos, false, lease, &rel_path, junction)
                 .await?;
             let counter = if hit {
                 &self.subtree_hits
@@ -1244,7 +1354,7 @@ impl DirectoryCache {
         }
 
         // Recursively construct subdirectory
-        self.construct_directory(digest, &dir_path, protos, lease, &rel_path)
+        self.construct_directory(digest, &dir_path, protos, lease, &rel_path, junction)
             .await
     }
 
@@ -1262,13 +1372,14 @@ impl DirectoryCache {
         protos: Option<&HashMap<DigestInfo, ProtoDirectory>>,
         lease: Option<&dyn DigestLease>,
         rel_path: &Path,
+        junction: JunctionContext<'_>,
     ) -> Result<(bool, PathBuf), Error> {
         if let Some((path, _size, _pin)) = self.acquire_entry(&digest).await {
             return Ok((true, path));
         }
         let scratch = self.allocate_scratch_path(TEMP_PREFIX);
         let construct = self
-            .get_or_create_entry(digest, &scratch, protos, false, lease, rel_path)
+            .get_or_create_entry(digest, &scratch, protos, false, lease, rel_path, junction)
             .await;
         Self::remove_tree_best_effort(&scratch).await;
         construct?;
@@ -1459,6 +1570,7 @@ impl DirectoryCache {
             hardlink_hits: self.hardlink_hits.load(Ordering::Relaxed),
             subtree_hits: self.subtree_hits.load(Ordering::Relaxed),
             subtree_misses: self.subtree_misses.load(Ordering::Relaxed),
+            junction_links: self.junction_links.load(Ordering::Relaxed),
             evictions: self.evictions.load(Ordering::Relaxed),
         }
     }
@@ -1533,6 +1645,10 @@ pub struct CacheStats {
     /// Subtree constructions not servable from the cache. Always zero unless
     /// `experimental_subtree_caching` is enabled.
     pub subtree_misses: u64,
+    /// Subtrees attached to an action's tree by one directory link instead
+    /// of a per-file hardlink pass. Always zero unless
+    /// `experimental_junction_paths` matched something.
+    pub junction_links: u64,
     /// Entries removed by LRU eviction. A high rate relative to hits means
     /// the cache is thrashing and `max_entries`/`max_size_bytes` should be
     /// raised.
@@ -1550,7 +1666,11 @@ async fn create_dir_link(target: &Path, link: &Path) -> Result<(), Error> {
     tokio::task::spawn_blocking(move || {
         // Junction targets must be absolute, normalized paths.
         let target = dunce::canonicalize(&target).map_err(|e| {
-            make_err!(Code::Internal, "Could not canonicalize {}: {e}", target.display())
+            make_err!(
+                Code::Internal,
+                "Could not canonicalize {}: {e}",
+                target.display()
+            )
         })?;
         junction::create(&target, &link).map_err(|e| {
             make_err!(
@@ -1567,9 +1687,13 @@ async fn create_dir_link(target: &Path, link: &Path) -> Result<(), Error> {
 
 #[cfg(not(windows))]
 async fn create_dir_link(target: &Path, link: &Path) -> Result<(), Error> {
-    fs::symlink(target, link)
-        .await
-        .err_tip(|| format!("Failed to create directory symlink {} -> {}", link.display(), target.display()))
+    fs::symlink(target, link).await.err_tip(|| {
+        format!(
+            "Failed to create directory symlink {} -> {}",
+            link.display(),
+            target.display()
+        )
+    })
 }
 
 #[cfg(test)]
@@ -1584,6 +1708,78 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    #[test]
+    fn junction_patterns_match_whole_paths_component_wise() {
+        let p = Path::new;
+        // Literal entries behave as an exact path comparison.
+        assert!(junction_path_matches("external", p("external")));
+        assert!(!junction_path_matches("external", p("external/foo")));
+        assert!(!junction_path_matches(
+            "external",
+            p("bazel-out/k8/bin/external")
+        ));
+        // `*` is one component; a trailing `*` is a prefix within one.
+        let pat = "bazel-out/*/bin/external/rules_rust++rust+*";
+        assert!(junction_path_matches(
+            pat,
+            p("bazel-out/k8-opt-exec/bin/external/rules_rust++rust+rw-1_tools")
+        ));
+        assert!(!junction_path_matches(
+            pat,
+            p("bazel-out/k8-opt-exec/bin/external")
+        ));
+        assert!(!junction_path_matches(
+            pat,
+            p("bazel-out/k8-opt-exec/bin/external/rules_rust++rust+rw-1_tools/bin")
+        ));
+        assert!(!junction_path_matches(
+            pat,
+            p("bazel-out/k8-opt-exec/bin/external/mycrate")
+        ));
+        assert!(!junction_path_matches(
+            pat,
+            p("bazel-out/a/b/bin/external/rules_rust++rust+x")
+        ));
+    }
+
+    #[test]
+    fn junction_needs_known_outputs_for_patterns_and_none_underneath() {
+        let pats = vec![
+            "external".to_string(),
+            "bazel-out/*/bin/external/tc*".to_string(),
+        ];
+        let tc = Path::new("bazel-out/k8/bin/external/tc1");
+        let unknown = JunctionContext::default();
+        let elsewhere = [PathBuf::from("bazel-out/k8/bin/external/crate/lib.rlib")];
+        let underneath = [PathBuf::from("bazel-out/k8/bin/external/tc1/out.txt")];
+        // Literals apply with or without outputs; patterns only with.
+        assert!(should_junction(&pats, Path::new("external"), unknown));
+        assert!(!should_junction(&pats, tc, unknown));
+        assert!(should_junction(
+            &pats,
+            tc,
+            JunctionContext {
+                outputs: Some(&elsewhere)
+            }
+        ));
+        // An output under the subtree vetoes it, literal or pattern alike.
+        assert!(!should_junction(
+            &pats,
+            tc,
+            JunctionContext {
+                outputs: Some(&underneath)
+            }
+        ));
+        let ext_out = [PathBuf::from("external/gen.txt")];
+        assert!(!should_junction(
+            &pats,
+            Path::new("external"),
+            JunctionContext {
+                outputs: Some(&ext_out)
+            }
+        ));
+    }
 
     /// Builds a `FastSlowStore` whose fast tier is a real `FilesystemStore`
     /// and whose slow tier is a `MemoryStore` — the same shape the worker
