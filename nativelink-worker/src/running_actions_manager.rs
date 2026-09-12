@@ -947,6 +947,7 @@ pub async fn prepare_action_inputs(
         digest,
         work_directory,
         None,
+        None,
     )
     .await
 }
@@ -958,6 +959,11 @@ async fn prepare_action_inputs_with_lease(
     digest: &DigestInfo,
     work_directory: &str,
     input_lease: Option<Arc<ActionInputLease>>,
+    // The action's declared outputs, relative to the input root, when the
+    // caller has its Command. This is what lets the directory cache apply
+    // `experimental_junction_paths` patterns safely: it will share a cached
+    // subtree by reference only if the action writes nothing under it.
+    output_paths: Option<&[PathBuf]>,
 ) -> Result<(), Error> {
     // Try cache first if available. Cache hits are safe while an action lease
     // is active because the directory cache pins its own materialized tree
@@ -972,18 +978,20 @@ async fn prepare_action_inputs_with_lease(
         fs::remove_dir(work_directory)
             .await
             .err_tip(|| format!("Failed to clear pre-created work directory {work_directory}"))?;
-        let cache_result = if let Some(input_lease) = &input_lease {
-            cache
-                .get_or_create_with_lease(
-                    *digest,
-                    Path::new(work_directory),
-                    Some(input_lease.as_ref()),
-                )
-                .await
-        } else {
-            cache
-                .get_or_create(*digest, Path::new(work_directory))
-                .await
+        let lease = input_lease
+            .as_deref()
+            .map(|lease| -> &dyn crate::directory_cache::DigestLease { lease });
+        let cache_result = match output_paths {
+            Some(outputs) => {
+                cache
+                    .get_or_create_for_action(*digest, Path::new(work_directory), lease, outputs)
+                    .await
+            }
+            None => {
+                cache
+                    .get_or_create_with_lease(*digest, Path::new(work_directory), lease)
+                    .await
+            }
         };
         match cache_result {
             Ok(cache_hit) => {
@@ -1560,38 +1568,63 @@ impl RunningActionImpl {
                 (self.running_actions_manager.callbacks.now_fn)();
         }
         let command = {
-            // Download and build out our input files/folders. Also fetch and decode our Command.
-            let command_fut = self.metrics().get_proto_command_from_store.wrap(async {
-                get_and_decode_digest::<ProtoCommand>(
-                    self.running_actions_manager.cas_store.as_ref(),
-                    self.action_info.command_digest.into(),
-                )
-                .await
-                .err_tip(|| "Converting command_digest to Command")
-            });
+            // Fetch and decode our Command first: the directory cache needs
+            // the declared output paths before it materializes the inputs,
+            // so it never attaches a shared cache subtree by reference that
+            // the action would then write into (`experimental_junction_paths`).
+            // The Command is one small proto; sequencing it ahead of the
+            // input tree costs a round-trip where the two used to overlap.
+            let command = self
+                .metrics()
+                .get_proto_command_from_store
+                .wrap(async {
+                    get_and_decode_digest::<ProtoCommand>(
+                        self.running_actions_manager.cas_store.as_ref(),
+                        self.action_info.command_digest.into(),
+                    )
+                    .await
+                    .err_tip(|| "Converting command_digest to Command")
+                })
+                .await?;
+            // Outputs relative to the input root. REAPI v2.1 clients send
+            // `output_paths`; older ones split files and directories, which
+            // `upload_results` merges the same way. Either is relative to the
+            // command's working directory.
+            let outputs: Vec<PathBuf> = if command.output_paths.is_empty() {
+                command
+                    .output_files
+                    .iter()
+                    .chain(command.output_directories.iter())
+                    .map(|p| Path::new(&command.working_directory).join(p))
+                    .collect()
+            } else {
+                command
+                    .output_paths
+                    .iter()
+                    .map(|p| Path::new(&command.working_directory).join(p))
+                    .collect()
+            };
             let filesystem_store_pin =
                 Pin::new(self.running_actions_manager.filesystem_store.as_ref());
-            let (command, ()) = try_join(command_fut, async {
-                fs::create_dir(&self.work_directory)
-                    .await
-                    .err_tip(|| format!("Error creating work directory {}", self.work_directory))?;
-                // Now the work directory has been created, we have to clean up.
-                self.did_cleanup.store(false, Ordering::Release);
-                // Download the input files/folder and place them into the temp directory.
-                // Use directory cache if available for better performance.
-                self.metrics()
-                    .download_to_directory
-                    .wrap(prepare_action_inputs_with_lease(
-                        &self.running_actions_manager.directory_cache,
-                        &self.running_actions_manager.cas_store,
-                        filesystem_store_pin,
-                        &self.action_info.input_root_digest,
-                        &self.work_directory,
-                        self.input_lease.clone(),
-                    ))
-                    .await
-            })
-            .await?;
+            fs::create_dir(&self.work_directory)
+                .await
+                .err_tip(|| format!("Error creating work directory {}", self.work_directory))?;
+            // Now the work directory has been created, we have to clean up.
+            self.did_cleanup.store(false, Ordering::Release);
+            // Download the input files/folder and place them into the temp directory.
+            // Use directory cache if available for better performance.
+            self.metrics()
+                .download_to_directory
+                .wrap(prepare_action_inputs_with_lease(
+                    &self.running_actions_manager.directory_cache,
+                    &self.running_actions_manager.cas_store,
+                    filesystem_store_pin,
+                    &self.action_info.input_root_digest,
+                    &self.work_directory,
+                    self.input_lease.clone(),
+                    Some(&outputs),
+                ))
+                .await?;
             command
         };
         {
