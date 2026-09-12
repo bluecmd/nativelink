@@ -45,6 +45,18 @@ COPY ewdk-env.cmd C:/ewdk/env.cmd
 RUN Copy-Item C:\ewdk\redist\x64\*.dll C:\Windows\System32\ ; \
     Get-ChildItem C:\Windows\System32\msvcp140.dll, C:\Windows\System32\vcruntime140.dll | Format-Table Name, Length
 
+# Let long-path-aware tools use paths beyond MAX_PATH (260). Bazel action
+# paths on a worker run ~70 chars of work directory plus bazel-out/<cfg>/bin/
+# external/<repo>/..., and rules_rust doubles the crate name for build-script
+# runfiles (<repo>/_bs.cargo_runfiles/<repo>/...): khronos_api's
+# include_bytes! of an extension XML came to 277 chars and failed with
+# "The system cannot find the path specified" (os error 3). rustc.exe is
+# manifested longPathAware, so this policy is the only missing piece; the
+# EWDK's link.exe is not, but it only ever sees exec-root-relative paths.
+RUN Set-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem' \
+      -Name LongPathsEnabled -Value 1 -Type DWord ; \
+    Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem' -Name LongPathsEnabled
+
 # Prove the staged toolchain actually compiles, links and runs a Win32
 # program inside this image before we ship it.
 COPY smoke/ C:/smoke/
