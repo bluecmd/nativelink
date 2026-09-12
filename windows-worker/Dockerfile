@@ -48,11 +48,12 @@ RUN Copy-Item C:\ewdk\redist\x64\*.dll C:\Windows\System32\ ; \
 # Let long-path-aware tools use paths beyond MAX_PATH (260). Bazel action
 # paths on a worker run ~70 chars of work directory plus bazel-out/<cfg>/bin/
 # external/<repo>/..., and rules_rust doubles the crate name for build-script
-# runfiles (<repo>/_bs.cargo_runfiles/<repo>/...): khronos_api's
-# include_bytes! of an extension XML came to 277 chars and failed with
-# "The system cannot find the path specified" (os error 3). rustc.exe is
-# manifested longPathAware, so this policy is the only missing piece; the
-# EWDK's link.exe is not, but it only ever sees exec-root-relative paths.
+# runfiles (<repo>/_bs.cargo_runfiles/<repo>/...); a measured case reached
+# 277 chars. Rust std bypasses the limit on its own and rustc.exe is
+# manifested longPathAware; this policy covers the rest (LLVM inside rustc,
+# process spawning). The EWDK's cl.exe/link.exe carry no manifest and stay
+# at 260 regardless -- keep their inputs exec-root relative. Details, the
+# sources for each claim, and what this does NOT fix: LONG-PATHS.md.
 RUN Set-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem' \
       -Name LongPathsEnabled -Value 1 -Type DWord ; \
     Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem' -Name LongPathsEnabled
