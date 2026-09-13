@@ -45,18 +45,11 @@ COPY ewdk-env.cmd C:/ewdk/env.cmd
 RUN Copy-Item C:\ewdk\redist\x64\*.dll C:\Windows\System32\ ; \
     Get-ChildItem C:\Windows\System32\msvcp140.dll, C:\Windows\System32\vcruntime140.dll | Format-Table Name, Length
 
-# Let long-path-aware tools use paths beyond MAX_PATH (260). Bazel action
-# paths on a worker run ~70 chars of work directory plus bazel-out/<cfg>/bin/
-# external/<repo>/..., and rules_rust doubles the crate name for build-script
-# runfiles (<repo>/_bs.cargo_runfiles/<repo>/...); a measured case reached
-# 277 chars. Rust std bypasses the limit on its own and rustc.exe is
-# manifested longPathAware; this policy covers the rest (LLVM inside rustc,
-# process spawning). The EWDK's cl.exe/link.exe carry no manifest and stay
-# at 260 regardless -- keep their inputs exec-root relative. Details, the
-# sources for each claim, and what this does NOT fix: LONG-PATHS.md.
-RUN Set-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem' \
-      -Name LongPathsEnabled -Value 1 -Type DWord ; \
-    Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem' -Name LongPathsEnabled
+# Windows long-path support (LongPathsEnabled) is deliberately NOT set in
+# this image: measured over the full input set of a green rules_rust build,
+# the longest action path was 243 characters and none exceeded 260, and
+# Rust std bypasses the limit on its own. The bar for adding it, and the
+# measurement to re-run before claiming it is needed, are in LONG-PATHS.md.
 
 # Prove the staged toolchain actually compiles, links and runs a Win32
 # program inside this image before we ship it.
