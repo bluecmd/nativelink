@@ -107,11 +107,35 @@ through a `crate.annotation` so the generated include is evaluated at
 compile time (`concat!(env!("CARGO_MANIFEST_DIR"), ...)`) with the XML files
 passed as `compile_data`.
 
-The setting stays because the length is real: the next crate to read a
-file from a runfiles tree through non-std code, or any tool handed such a
-path on its command line, hits the ceiling for real. It is defense in
-depth, not the fix for that bug, and this file exists so nobody has to
-rediscover which.
+## Is it needed at all?
+
+Measured after the first green Windows build (2026-09-13), over every
+file the workers had materialized (117,126 files across the directory
+cache, each counted at the length it has inside an action directory,
+`C:\nativelink-data\work\<uuid>\work\` + relative path):
+
+| | |
+| --- | --- |
+| longest real action path | **243** characters |
+| mean | 115 |
+| paths over 260 | **0** |
+
+The longest is a build-script runfiles entry,
+`bazel-out\k8-opt\bin\external\rules_rust++crate+crates__windows_x86_64_msvc-0.52.6\_bs.cargo_runfiles\rules_rust++crate+crates__windows_x86_64_msvc-0.52.6\lib\windows.0.52.0.lib`.
+The 277-character path quoted above only ever existed inside the broken
+generated file; once that was fixed, the corresponding real path is about
+170 characters.
+
+So, as of that measurement, this setting has fixed no observed failure and
+prevented no observed one. It is a hedge with 17 characters of headroom on
+the deepest real path: a crate with a longer name or deeper data files in
+its runfiles would cross 260, and if a non-std tool then touched that path
+this policy is the only thing standing between it and `os error 3`. That
+is a prediction, not a fault. It is kept because it costs nothing at
+runtime and is honestly labelled; if it is ever suspected of causing a
+problem, remove the `RUN` line and rebuild — nothing currently depends on
+it. Re-measure with the PowerShell in the commit that added this section
+before assuming otherwise.
 
 ## Alternatives considered
 
