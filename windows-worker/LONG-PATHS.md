@@ -2,9 +2,15 @@
 
 The worker image does **not** set `LongPathsEnabled`. It briefly did
 (image `windows-ltsc2025-ewdk-2ed0fc9e`, 2026-09-12), on a misdiagnosis;
-it was removed once measured, and the build was verified green without
-it. This file records the investigation so the same mistake is not made
-again, and states what it would take to justify the setting.
+it was removed once measured (image `windows-ltsc2025-ewdk-1beb98c8`),
+and the build was verified green without it: `code/wgpu-test` pipeline
+174, Windows job 467, run with `--noremote_accept_cached` so that every
+action executed rather than coming from the action cache — `609
+processes: 278 internal, 331 remote`, `teapot-forest.exe` produced. (A
+run reporting "N remote cache hit" executed nothing on the workers and
+verifies nothing about them; two such runs were mistaken for evidence
+before this one.) This file records the investigation so the same mistake
+is not made again, and states what it would take to justify the setting.
 
 ## What was seen, and what it actually was
 
